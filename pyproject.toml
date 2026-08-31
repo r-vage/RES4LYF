@@ -1,6 +1,6 @@
 [project]
 name = "RES4LYF"
-version = "1.0.2"
+version = "1.1.0"
 description = "Superior sampling with RES4LYF: The power of BongMath for ComfyUI"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -25,13 +25,14 @@ dependencies = [
     "opencv-python",
     "matplotlib",
     "pywavelets",
-    "numpy",
+    "numpy>=1.26.4",
 ]
 
 [project.urls]
 Homepage = "https://github.com/ClownsharkBatwing/RES4LYF"
 Repository = "https://github.com/ClownsharkBatwing/RES4LYF"
-Issues = "https://github.com/ClownsharkBatwing/RES4LYF/issues"
+Documentation = "https://github.com/ClownsharkBatwing/RES4LYF/wiki"
+"Bug Tracker" = "https://github.com/ClownsharkBatwing/RES4LYF/issues"
 
 [build-system]
 requires = ["setuptools>=61.0", "wheel"]
@@ -42,8 +43,6 @@ packages = ["RES4LYF"]
 
 [tool.setuptools.package-data]
 RES4LYF = ["*.json", "web/**/*", "example_workflows/**/*"]
-
-# Used by Comfy Registry https://comfyregistry.org
 
 [tool.comfy]
 PublisherId = "clownsharkbatwing"
