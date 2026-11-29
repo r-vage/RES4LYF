@@ -17,7 +17,7 @@ from torch import Tensor, nn
 from typing import Optional, Callable, Tuple, Dict, Any, Union, TYPE_CHECKING, TypeVar
 
 from .res4lyf import RESplain
-from .helper  import get_res4lyf_scheduler_list
+from .helper  import get_res4lyf_scheduler_list, get_torch_device, clamp_dtype
 
 
 def rescale_linear(input, input_min, input_max, output_min, output_max):
@@ -1324,9 +1324,9 @@ class ClownScheduler:
                                             flip_schedule   = flip_schedule,
                                             )
         else:
-            default_dtype  = torch.float64
-            default_device = torch.device("cuda") 
-            
+            default_device = get_torch_device()
+            default_dtype  = clamp_dtype(torch.float64, default_device)
+
             if scheduler_end_step == -1:
                 scheduler_total_steps = total_steps - scheduler_start_step
             else:
@@ -1369,9 +1369,9 @@ class ClownScheduler:
                                 flip_schedule            = False,
                                 ) -> Tuple[Tensor]:
 
-        default_dtype  = torch.float64
-        default_device = torch.device("cuda") 
-        
+        default_device = get_torch_device()
+        default_dtype  = clamp_dtype(torch.float64, default_device)
+
         return (None,)
 
 
@@ -1418,17 +1418,16 @@ def get_sigmas(model, scheduler, steps, denoise, shift=0.0, lq_inflection_percen
         RESplain("model_sampling shift manually set to " + str(shift), debug=True)
     
     if scheduler == "beta57":
-        sigmas = comfy.samplers.beta_scheduler(model_sampling, total_steps, alpha=0.5, beta=0.7).cpu()
+        sigmas = comfy.samplers.beta_scheduler(model_sampling, total_steps, alpha=0.5, beta=0.7)
     elif scheduler == "linear_quadratic":
         linear_steps = int(total_steps * lq_inflection_percent)
-        sigmas = comfy.samplers.linear_quadratic_schedule(model_sampling, total_steps, threshold_noise=lq_threshold_noise, linear_steps=linear_steps).cpu()
+        sigmas = comfy.samplers.linear_quadratic_schedule(model_sampling, total_steps, threshold_noise=lq_threshold_noise, linear_steps=linear_steps)
     else:
-        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, total_steps).cpu()
+        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, total_steps)
     
     if isinstance(sigmas, tuple):
         sigmas = sigmas[0]
-    sigmas = sigmas[-(steps + 1):]
-    return sigmas
+    return sigmas[-(steps + 1):].cpu()
 
 #/// Adam Kormendi /// Inspired from Unreal Engine Maths ///
 

@@ -4,7 +4,16 @@ All notable changes to this fork of RES4LYF will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed
+### Upstream 1.2.2
+
+- Merged 21 upstream commits covering packed audio/video noise, sampling from a denoised chain output, empty latent resizing for 16× VAEs, SDXL regional attention, and device and precision handling. [Upstream changes](https://github.com/ClownsharkBatwing/RES4LYF/compare/f2cd3d7...cb2c312)
+- Missing prompts now inherit the connected prompt’s shape, dtype, and model-specific metadata. Regional callbacks stay with the prompt that owns them. With both inputs disconnected, ZImage and Lumina2 use the model’s text width and supply the empty metadata dictionary ComfyUI expects.
+- Regional prompts can have different token lengths. The deprecated positive truncation node validates SD3 inputs and continues to pass unpooled conditioning through for existing fork workflows.
+- Runge–Kutta samplers run the denoiser on the model’s device and return results to the latent’s device. Frequency separation and sharpening keep float32 outputs and use a supported intermediate precision. All positive blur sizes now produce a valid OpenCV kernel.
+- Both custom schedulers register once in ComfyUI’s handler and name lists. The fork’s wheel includes its sampler modules, web assets, workflows, and license. Its NumPy requirement matches `requirements.txt`.
+
+### Earlier fork fixes
+
 - fix: ClownRegionalConditioning2 fails when different regions result in different T5 token lengths (#250/2)
   - During `merge_with_base`, attention masks (shape `(B, T)`) or other 2D/1D tensor pieces in the info dictionary were not padded to the same token length because `dim=-2` resolved to the batch dimension.
   - Dynamically resolve the padding dimension based on tensor rank (using `-1` for 2D/1D tensors instead of the default `-2`).

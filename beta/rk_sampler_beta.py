@@ -11,7 +11,7 @@ from comfy.model_sampling import EPS
 import comfy
 
 from ..res4lyf              import RESplain
-from ..helper               import ExtraOptions, FrameWeightsManager
+from ..helper               import ExtraOptions, FrameWeightsManager, clamp_dtype
 from ..latents              import lagrange_interpolation, get_collinear, get_orthogonal, get_cosine_similarity, get_pearson_similarity, \
                                    get_slerp_weight_for_cossim, get_slerp_ratio, slerp_tensor, get_edge_mask, normalize_zscore, \
                                    compute_slerp_ratio_for_target, find_slerp_ratio_grid, \
@@ -146,7 +146,7 @@ def sample_rk_beta(
 
         noise_scaling_weight          : float              = 0.0,
         noise_scaling_type            : str                = "sampler",
-        noise_scaling_mode            : str                = "linear",
+        noise_scaling_mode            : str                = "hard",
         noise_scaling_eta             : float              = 0.0,
         noise_scaling_cycles          : int                = 1,
         
@@ -258,8 +258,10 @@ def sample_rk_beta(
     #   noise_dtype: the dtype noise is generated at — decides which noise realization a seed
     #       produces (torch's RNG stream differs per dtype), independent of the math precision.
     EO             = ExtraOptions(extra_options)
-    default_dtype  = EO("default_dtype", torch.float64)
-    work_dtype     = EO("work_dtype",    torch.float32)
+    model_device   = model.inner_model.inner_model.device #x.device
+    work_device    = 'cpu' if EO("work_device_cpu") else model_device
+    default_dtype  = clamp_dtype(EO("default_dtype", torch.float64), work_device)
+    work_dtype     = clamp_dtype(EO("work_dtype",    torch.float32), work_device)
 
     REPORT_VRAM    = EO("report_vram") and torch.cuda.is_available()
     if REPORT_VRAM:
@@ -280,8 +282,6 @@ def sample_rk_beta(
             _VRAM_CAP_SET = False
 
     extra_args     = {} if extra_args     is None else extra_args
-    model_device   = model.inner_model.inner_model.device #x.device
-    work_device    = 'cpu' if EO("work_device_cpu") else model_device
 
     state_info     = {} if state_info     is None else state_info
     state_info_out = {} if state_info_out is None else state_info_out
@@ -422,7 +422,7 @@ def sample_rk_beta(
     
     NS.init_noise_samplers(x, noise_seed, noise_seed_substep, noise_sampler_type, noise_sampler_type_substep, noise_mode_sde, noise_mode_sde_substep, \
                             overshoot_mode, overshoot_mode_substep, noise_boost_step, noise_boost_substep, alpha, alpha_substep, k, k_substep, \
-                            last_rng=last_rng, last_rng_substep=last_rng_substep,)
+                            last_rng=last_rng, last_rng_substep=last_rng_substep, latent_shapes=latent_shapes,)
 
     data_               = None
     eps_                = None
@@ -823,7 +823,7 @@ def sample_rk_beta(
             if sampler_mode in {"unsample", "resample"}:
                 data_prev_ = state_info.get('data_prev_')
                 if data_prev_ is not None:
-                    if x.shape == state_info['raw_x'].shape:
+                    if x.shape == data_prev_.shape[1:]:
                         data_prev_ = state_info['data_prev_'].clone().to(dtype=work_dtype, device=work_device)
                     else:
                         resized_items = [
@@ -1188,10 +1188,7 @@ def sample_rk_beta(
                             if noise_scaling_type == "model"       and noise_scaling_weight != 0 and noise_scaling_eta > 0:
                                 s_tmp = lying_s_[row]
                                 if RK.multistep_stages > 0:
-                                    try:
-                                        s_tmp = lying_sd
-                                    except NameError:
-                                        s_tmp = NS.s_[row]
+                                    s_tmp = lying_sd
 
                             # SYNC GUIDE ---------------------------
                             if LG.guide_mode.startswith("sync") and (LG.lgw[step_sched] == 0 and LG.lgw_inv[step_sched] == 0 and LG.lgw_sync[step_sched] == 0 and LG.lgw_sync_inv[step_sched] == 0):
@@ -1826,10 +1823,7 @@ def sample_rk_beta(
                                     lying_sd = sub_lying_sd
                                 substep_noise_scaling_ratio = NS.s_[row+1]/lying_s_[row+1]
                                 if RK.multistep_stages > 0:
-                                    try:
-                                        substep_noise_scaling_ratio = sigma_next/lying_sd                   #fails with resample?
-                                    except NameError:
-                                        substep_noise_scaling_ratio = sigma_next/s_tmp                      #fails with resample?
+                                    substep_noise_scaling_ratio = sigma_next/lying_sd
                                 
                                 lying_eps_row_factor = (1 - noise_scaling_weight*(substep_noise_scaling_ratio-1))
 

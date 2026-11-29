@@ -3,14 +3,13 @@ from torch import Tensor
 from typing import Optional, Callable, Tuple, List, Dict, Any, Union
 
 import comfy.model_patcher
-import comfy.model_management
 import comfy.supported_models
 
 import itertools 
 
 from .phi_functions        import Phi
 from .rk_coefficients_beta import get_implicit_sampler_name_list, get_rk_methods_beta
-from ..helper              import ExtraOptions
+from ..helper              import ExtraOptions, get_torch_device, clamp_dtype
 from ..latents             import get_orthogonal, get_collinear, get_cosine_similarity, tile_latent, untile_latent
 
 from ..res4lyf             import RESplain, is_debug_logging_enabled
@@ -35,14 +34,14 @@ class RK_Method_Beta:
                 VE_MODEL              : bool,
                 noise_anchor          : float,
                 noise_boost_normalize : bool        = True,
-                model_device          : str         = 'cuda',
+                model_device          : str         = None,
                 work_device           : str         = 'cpu',
                 dtype                 : torch.dtype = torch.float64,
                 extra_options         : str         = ""
                 ):
-        
+
         self.work_device                 = work_device
-        self.model_device                = model_device
+        self.model_device                = model_device if model_device is not None else get_torch_device()
         self.dtype                       : torch.dtype = dtype
 
         self.model                       = model
@@ -90,7 +89,7 @@ class RK_Method_Beta:
 
         # ComfyUI casts the latent to the model's compute dtype before the network runs, so precision
         # above work_dtype never reaches the model — it only widens ComfyUI's cond/CFG temporaries.
-        self.work_dtype                  : torch.dtype              = self.EO("work_dtype", torch.float32)
+        self.work_dtype                  : torch.dtype              = clamp_dtype(self.EO("work_dtype", torch.float32), work_device, self.model_device)
 
         self.LINEAR_ANCHOR_X_0           : float                    = noise_anchor
         
@@ -124,7 +123,7 @@ class RK_Method_Beta:
             VE_MODEL      : bool,
             noise_anchor  : float       = 1.0,
             noise_boost_normalize  : bool = True,
-            model_device  : str         = 'cuda',
+            model_device  : str         = None,
             work_device   : str         = 'cpu',
             dtype         : torch.dtype = torch.float64,
             extra_options : str         = ""
@@ -162,9 +161,10 @@ class RK_Method_Beta:
         return eps, denoised
     
     def model_denoised(self, x:Tensor, sigma:Tensor, **extra_args) -> Tensor:
-        if x.dtype != self.work_dtype:
-            x     = x    .to(self.work_dtype)
-            sigma = sigma.to(self.work_dtype)
+        # Only the network evaluation moves to the model device. RK arithmetic stays with the latent.
+        work_device = x.device
+        x = x.to(device=self.model_device, dtype=self.work_dtype)
+        sigma = sigma.to(device=self.model_device, dtype=self.work_dtype)
         s_in     = x.new_ones([x.shape[0]])
         control_tiles = None
         y0_style_pos = self.extra_args['model_options']['transformer_options'].get("y0_style_pos")
@@ -235,9 +235,9 @@ class RK_Method_Beta:
             if positive_control is not None and hasattr(positive_control, 'cond_hint_original'):
                 positive_cond_hint_init = positive_control.cond_hint.clone() if positive_control.cond_hint is not None else None
                 if positive_control.cond_hint_original.shape[-1] != x.shape[-2] * self.latent_compression_ratio or positive_control.cond_hint_original.shape[-2] != x.shape[-1] * self.latent_compression_ratio:
-                    positive_control_pretile = comfy.utils.common_upscale(positive_control.cond_hint_original.clone().to(torch.float16).to('cuda'), x.shape[-1] * self.latent_compression_ratio, x.shape[-2] * self.latent_compression_ratio, "bislerp", "disabled")
+                    positive_control_pretile = comfy.utils.common_upscale(positive_control.cond_hint_original.clone().to(torch.float16).to(self.model_device), x.shape[-1] * self.latent_compression_ratio, x.shape[-2] * self.latent_compression_ratio, "bislerp", "disabled")
                     positive_control.cond_hint_original = positive_control_pretile.to(positive_control.cond_hint_original)
-                positive_control_pretile = positive_control.cond_hint_original.clone().to(torch.float16).to('cuda')
+                positive_control_pretile = positive_control.cond_hint_original.clone().to(torch.float16).to(self.model_device)
                 control_tiles, control_orig_shape, control_grid, control_strides = tile_latent(positive_control_pretile, tile_size=(tile_h_full,tile_w_full))
                 control_tiles = control_tiles
             
@@ -292,7 +292,7 @@ class RK_Method_Beta:
             self.extra_args['model_options']['transformer_options']['y0_style_neg'] = y0_style_neg
         
         denoised = self.calc_cfg_channelwise(denoised)
-        return denoised
+        return denoised.to(work_device)
 
     def update_transformer_options(self,
                 transformer_options : Optional[dict] = None,
@@ -897,7 +897,7 @@ class RK_Method_Exponential(RK_Method_Beta):
                 noise_anchor  : float,
                 noise_boost_normalize  : bool,
 
-                model_device  : str         = 'cuda',
+                model_device  : str         = None,
                 work_device   : str         = 'cpu',
                 dtype         : torch.dtype = torch.float64,
                 extra_options : str         = "",
@@ -941,34 +941,30 @@ class RK_Method_Exponential(RK_Method_Beta):
                 transformer_options : Optional[dict] = None,
                 ) -> Tuple[Tensor, Tensor]:
         
-        # Keep every operand on ComfyUI's active compute device.  This is
-        # important when the sampler's work device differs from the model.
-        device = comfy.model_management.get_torch_device()
-        x_d = x.to(device)
-        sub_sigma_d = sub_sigma.to(device)
-        x_0_d = x_0.to(device) if x_0 is not None else x_d
-        sigma_d = sigma.to(device) if sigma is not None else sub_sigma_d
+        x_0 = x if x_0 is None else x_0.to(x.device)
+        sub_sigma = sub_sigma.to(x.device)
+        sigma = sub_sigma if sigma is None else sigma.to(x.device)
         
         if transformer_options is not None:
             self.extra_args.setdefault("model_options", {}).setdefault("transformer_options", {}).update(transformer_options)
 
-        denoised = self.model_denoised(x_d, sub_sigma_d, **self.extra_args)
+        denoised = self.model_denoised(x, sub_sigma, **self.extra_args)
         
-        eps_anchored = (x_0_d - denoised) / sigma_d
-        eps_unmoored = (x_d   - denoised) / sub_sigma_d
+        eps_anchored = (x_0 - denoised) / sigma
+        eps_unmoored = (x   - denoised) / sub_sigma
         
         eps      = eps_unmoored + self.LINEAR_ANCHOR_X_0 * (eps_anchored - eps_unmoored)
         
-        denoised_out = x_0_d - sigma_d * eps
+        denoised = x_0 - sigma * eps
         
-        epsilon_out = denoised_out - x_0_d
+        epsilon  = denoised - x_0
         
         #epsilon = denoised - x
         
         if self.EO("exp2lin_override"):
-            epsilon_out = (x_0_d - denoised_out) / sigma_d
+            epsilon = (x_0 - denoised) / sigma
         
-        return epsilon_out, denoised_out
+        return epsilon, denoised
     
     def get_eps(self, *args):
         if   len(args) == 3:
@@ -1051,7 +1047,7 @@ class RK_Method_Linear(RK_Method_Beta):
                 VE_MODEL      : bool,
                 noise_anchor  : float,
                 noise_boost_normalize  : bool,
-                model_device  : str         = 'cuda',
+                model_device  : str         = None,
                 work_device   : str         = 'cpu',
                 dtype         : torch.dtype = torch.float64,
                 extra_options : str         = "",
@@ -1092,21 +1088,17 @@ class RK_Method_Linear(RK_Method_Beta):
                 transformer_options : Optional[dict] = None,
                 ) -> Tuple[Tensor, Tensor]:
         
-        # Keep every operand on ComfyUI's active compute device.  This is
-        # important when the sampler's work device differs from the model.
-        device = comfy.model_management.get_torch_device()
-        x_d = x.to(device)
-        sub_sigma_d = sub_sigma.to(device)
-        x_0_d = x_0.to(device) if x_0 is not None else x_d
-        sigma_d = sigma.to(device) if sigma is not None else sub_sigma_d
+        x_0 = x if x_0 is None else x_0.to(x.device)
+        sub_sigma = sub_sigma.to(x.device)
+        sigma = sub_sigma if sigma is None else sigma.to(x.device)
         
         if transformer_options is not None:
             self.extra_args.setdefault("model_options", {}).setdefault("transformer_options", {}).update(transformer_options)     
         
-        denoised = self.model_denoised(x_d, sub_sigma_d, **self.extra_args)
+        denoised = self.model_denoised(x, sub_sigma, **self.extra_args)
 
-        epsilon_anchor   = (x_0_d - denoised) / sigma_d
-        epsilon_unmoored =   (x_d - denoised) / sub_sigma_d
+        epsilon_anchor   = (x_0 - denoised) / sigma
+        epsilon_unmoored =   (x - denoised) / sub_sigma
         
         epsilon = epsilon_unmoored + self.LINEAR_ANCHOR_X_0 * (epsilon_anchor - epsilon_unmoored)
 

@@ -15,6 +15,12 @@ from PIL import Image, ImageFilter, ImageEnhance
 
 import comfy
 
+from .helper import get_torch_device, clamp_dtype
+
+def _image_work_tensor(image, device=None):
+    device = image.device if device is None else device
+    return image.to(device=device, dtype=clamp_dtype(torch.float64, device))
+
 # tensor -> PIL
 def tensor2pil(image):
     return Image.fromarray(np.clip(255. * image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
@@ -336,7 +342,7 @@ class Film_Grain:
         for i in range(img_batch.shape[0]):
             img = img_batch[i].unsqueeze(0)
             img = tensor2pil(img)
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = get_torch_device()
         
             # apply grayscale noise with specified density/intensity/highlights to PIL image
             img_gray = img.convert('L')
@@ -408,7 +414,7 @@ class Image_Grain_Add:
         for i in range(img_batch.shape[0]):
             img = img_batch[i].unsqueeze(0)
             img = tensor2pil(img)
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            device = get_torch_device()
         
             # apply grayscale noise with specified density/intensity/highlights to PIL image
             img_gray = img.convert('L')
@@ -468,11 +474,13 @@ class Frequency_Separation_Hard_Light:
 
     def main(self, high_pass=None, original=None, low_pass=None):
 
+        device = get_torch_device()
+
         if high_pass is None:
-            high_pass = hard_light_freq_sep(original.to(torch.float64).to('cuda'), low_pass.to(torch.float64).to('cuda'))
-        
+            high_pass = hard_light_freq_sep(_image_work_tensor(original, device), _image_work_tensor(low_pass, device))
+
         if original is None:
-            original = hard_light_blend(low_pass.to(torch.float64).to('cuda'), high_pass.to(torch.float64).to('cuda'))
+            original = hard_light_blend(_image_work_tensor(low_pass, device), _image_work_tensor(high_pass, device))
 
         return (high_pass.to(torch.float32), original.to(torch.float32), low_pass.to(torch.float32),)
 
@@ -501,15 +509,15 @@ class Frequency_Separation_Hard_Light_LAB:
     def main(self, high_pass=None, original=None, low_pass=None):
 
         if original is not None:
-            lab_original = rgb_to_lab(original.to(torch.float64).permute(0, 3, 1, 2))
+            lab_original = rgb_to_lab(_image_work_tensor(original).permute(0, 3, 1, 2))
             lab_original_normalized = normalize_lab(lab_original)
         
         if low_pass is not None:
-            lab_low_pass = rgb_to_lab(low_pass.to(torch.float64).permute(0, 3, 1, 2))
+            lab_low_pass = rgb_to_lab(_image_work_tensor(low_pass).permute(0, 3, 1, 2))
             lab_low_pass_normalized = normalize_lab(lab_low_pass)
 
         if high_pass is not None:
-            lab_high_pass = rgb_to_lab(high_pass.to(torch.float64).permute(0, 3, 1, 2))
+            lab_high_pass = rgb_to_lab(_image_work_tensor(high_pass).permute(0, 3, 1, 2))
             lab_high_pass_normalized = normalize_lab(lab_high_pass)
 
         #original_l = lab_original_normalized[:, :1, :, :]  
@@ -633,11 +641,11 @@ class Image_Channels_LAB:
     def main(self, RGB=None, L=None, A=None, B=None):
 
         if RGB is not None:
-            LAB = rgb_to_lab(RGB.to(torch.float64).permute(0, 3, 1, 2))
+            LAB = rgb_to_lab(_image_work_tensor(RGB).permute(0, 3, 1, 2))
             L, A, B = LAB[:, 0:1, :, :], LAB[:, 1:2, :, :], LAB[:, 2:3, :, :]
         else:
             LAB = torch.cat([L,A,B], dim=1)
-            RGB = lab_to_rgb(LAB.to(torch.float64)).permute(0,2,3,1)
+            RGB = lab_to_rgb(_image_work_tensor(LAB)).permute(0,2,3,1)
 
         return (RGB.to(torch.float32), L.to(torch.float32), A.to(torch.float32), B.to(torch.float32),)
     
@@ -666,10 +674,10 @@ class Frequency_Separation_Vivid_Light:
     def main(self, high_pass=None, original=None, low_pass=None):
 
         if high_pass is None:
-            high_pass = hard_light_freq_sep(low_pass.to(torch.float64), original.to(torch.float64))
+            high_pass = hard_light_freq_sep(_image_work_tensor(low_pass), _image_work_tensor(original))
         
         if original is None:
-            original = hard_light_blend(high_pass.to(torch.float64), low_pass.to(torch.float64))
+            original = hard_light_blend(_image_work_tensor(high_pass), _image_work_tensor(low_pass))
 
         return (high_pass.to(torch.float32), original.to(torch.float32), low_pass.to(torch.float32),)
 
@@ -697,11 +705,13 @@ class Frequency_Separation_Linear_Light:
 
     def main(self, high_pass=None, original=None, low_pass=None):
 
+        device = get_torch_device()
+
         if high_pass is None:
-            high_pass = linear_light_freq_sep(original.to(torch.float64).to('cuda'), low_pass.to(torch.float64).to('cuda'))
-        
+            high_pass = linear_light_freq_sep(_image_work_tensor(original, device), _image_work_tensor(low_pass, device))
+
         if original is None:
-            original = linear_light_blend(low_pass.to(torch.float64).to('cuda'), high_pass.to(torch.float64).to('cuda'))
+            original = linear_light_blend(_image_work_tensor(low_pass, device), _image_work_tensor(high_pass, device))
 
         return (high_pass.to(torch.float32), original.to(torch.float32), low_pass.to(torch.float32),)
 
@@ -732,7 +742,7 @@ class Frequency_Separation_FFT:
     def main(self, high_pass=None, original=None, low_pass=None, cutoff=5.0, sigma=5.0):
 
         if high_pass is None:
-            low_pass, high_pass = freq_sep_fft(original.to(torch.float64), cutoff=cutoff, sigma=sigma)
+            low_pass, high_pass = freq_sep_fft(_image_work_tensor(original), cutoff=cutoff, sigma=sigma)
         
         if original is None:
             original = low_pass + high_pass
@@ -808,7 +818,8 @@ class ImageMedianBlur:
     CATEGORY     = "RES4LYF/images"
 
     def main(self, images, size):
-        size -= 1
+        if size % 2 == 0:
+            size -= 1
 
         img = images.clone().detach()
         img = (img * 255).to(torch.uint8)
@@ -836,7 +847,8 @@ class ImageGaussianBlur:
     CATEGORY     = "RES4LYF/images"
 
     def main(self, images, size):
-        size -= 1 
+        if size % 2 == 0:
+            size -= 1
 
         img = images.clone().detach()
         img = (img * 255).to(torch.uint8)
@@ -846,7 +858,7 @@ class ImageGaussianBlur:
 
 
 def fast_smudge_blur_comfyui(img, kernel_size=51):
-    img = img.to('cuda').float()
+    img = img.to(get_torch_device()).float()
 
     # (b, h, w, c) to (b, c, h, w)
     img = img.permute(0, 3, 1, 2)
@@ -885,7 +897,7 @@ class FastSmudgeBlur:
     CATEGORY     = "RES4LYF/images"
 
     def main(self, images, kernel_size):
-        img = images.clone().detach().to('cuda').float()
+        img = images.clone().detach().to(get_torch_device()).float()
         
         # (b, h, w, c) to (b, c, h, w)
         img = img.permute(0, 3, 1, 2)

@@ -1,10 +1,11 @@
 [project]
 name = "RES4LYF"
-version = "1.1.0"
+version = "1.2.2"
 description = "Superior sampling with RES4LYF: The power of BongMath for ComfyUI"
 readme = "README.md"
-requires-python = ">=3.9"
-license = {text = "Custom Commercial Restriction License - See LICENSE file"}
+requires-python = ">=3.10"
+license = "LicenseRef-RES4LYF"
+license-files = ["LICENSE"]
 authors = [
     {name = "ClownsharkBatwing"},
 ]
@@ -15,7 +16,6 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Multimedia :: Graphics",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -25,7 +25,7 @@ dependencies = [
     "opencv-python",
     "matplotlib",
     "pywavelets",
-    "numpy>=1.26.4",
+    "numpy",
 ]
 
 [project.urls]
@@ -35,14 +35,20 @@ Documentation = "https://github.com/ClownsharkBatwing/RES4LYF/wiki"
 "Bug Tracker" = "https://github.com/ClownsharkBatwing/RES4LYF/issues"
 
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["RES4LYF"]
+include-package-data = false
+package-dir = {RES4LYF = "."}
+packages = [
+    "RES4LYF", "RES4LYF.aura", "RES4LYF.beta", "RES4LYF.chroma", "RES4LYF.flux",
+    "RES4LYF.hidream", "RES4LYF.legacy", "RES4LYF.legacy.flux", "RES4LYF.lightricks",
+    "RES4LYF.lightricks.vae", "RES4LYF.misc_scripts", "RES4LYF.sd", "RES4LYF.sd35", "RES4LYF.wan",
+]
 
 [tool.setuptools.package-data]
-RES4LYF = ["*.json", "web/**/*", "example_workflows/**/*"]
+RES4LYF = ["web/js/*.js", "web/js/res4lyf.default.json", "example_workflows/**/*", "workflows/*.png"]
 
 [tool.comfy]
 PublisherId = "clownsharkbatwing"

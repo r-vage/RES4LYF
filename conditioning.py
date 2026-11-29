@@ -19,7 +19,7 @@ import gc
 
 from .sigmas  import get_sigmas
 
-from .helper  import initialize_or_scale, precision_tool, get_res4lyf_scheduler_list, pad_tensor_list_to_max_len
+from .helper  import initialize_or_scale, precision_tool, get_res4lyf_scheduler_list, pad_tensor_list_to_max_len, get_torch_device, clamp_dtype
 from .latents import get_orthogonal, get_collinear
 from .res4lyf import RESplain
 from .beta.constants import MAX_STEPS
@@ -162,9 +162,24 @@ class StyleModelApplyStyle:
         return (c, )
 
 
-class ConditioningZeroAndTruncate: 
-    # needs updating to ensure dims are correct for arbitrary models without hardcoding. 
-    # vanilla ConditioningZeroOut node doesn't truncate and SD3.5M degrades badly with large embeddings, even if zeroed out, as the negative conditioning
+class ConditioningZeroAndTruncate:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"conditioning": ("CONDITIONING", )},
+            "optional": {"model": ("MODEL", {"tooltip": "Optional. Identifies the model instead of guessing it from the conditioning shape."})},
+        }
+    RETURN_TYPES = ("CONDITIONING",)
+    RETURN_NAMES = ("conditioning",)
+    FUNCTION     = "zero_out"
+    CATEGORY     = "RES4LYF/conditioning"
+    DESCRIPTION  = "Zeroes the text embeddings and keeps every other key. SD3 conditioning is also truncated to its empty-prompt length."
+
+    def zero_out(self, conditioning, model=None):
+        return (empty_conditioning_from_sibling(conditioning, model), )
+
+
+class ConditioningTruncate:
     @classmethod
     def INPUT_TYPES(cls):
         return { "required": {"conditioning": ("CONDITIONING", )}}
@@ -172,46 +187,20 @@ class ConditioningZeroAndTruncate:
     RETURN_NAMES = ("conditioning",)
     FUNCTION     = "zero_out"
     CATEGORY     = "RES4LYF/conditioning"
-    DESCRIPTION  = "Use for negative conditioning with SD3.5. ConditioningZeroOut does not truncate the embedding, \
-                    which results in severe degradation of image quality with SD3.5 when the token limit is exceeded."
-
-    def zero_out(self, conditioning):
-        c = []
-        for t in conditioning:
-            d = t[1].copy()
-            pooled_output = d.get("pooled_output", None)
-            if pooled_output is not None:
-                d["pooled_output"] = torch.zeros((1,2048), dtype=t[0].dtype, device=t[0].device)
-                n = [torch.zeros((1,154,4096), dtype=t[0].dtype, device=t[0].device), d]
-            else:
-                n = [torch.zeros_like(t[0]), d]
-            c.append(n)
-        return (c, )
-
-
-class ConditioningTruncate: 
-    # needs updating to ensure dims are correct for arbitrary models without hardcoding. 
-    @classmethod
-    def INPUT_TYPES(cls):
-        return { "required": {"conditioning": ("CONDITIONING", )}}
-    RETURN_TYPES = ("CONDITIONING",)
-    RETURN_NAMES = ("conditioning",)
-    FUNCTION     = "zero_out"
-    CATEGORY     = "RES4LYF/conditioning"
-    DESCRIPTION  = "Use for positive conditioning with SD3.5. Tokens beyond 77 result in degradation of image quality."
+    DESCRIPTION  = "Deprecated. Truncates SD3 positive conditioning to 154 tokens. Unpooled inputs pass through for compatibility."
     EXPERIMENTAL = True
+    DEPRECATED   = True
 
     def zero_out(self, conditioning):
+        if all(extras.get("pooled_output") is None for _, extras in conditioning):
+            return ([[tokens, extras.copy()] for tokens, extras in conditioning], )
+        if not is_sd3_conditioning(conditioning):
+            raise ValueError("ConditioningTruncate only works with SD3 conditioning and is deprecated. Remove it, or use ConditioningZeroAndTruncate for negatives.")
         c = []
         for t in conditioning:
             d = t[1].copy()
-            pooled_output = d.get("pooled_output", None)
-            if pooled_output is not None:
-                d["pooled_output"] = d["pooled_output"][:, :2048]
-                n = [t[0][:, :154, :4096], d]
-            else:
-                n = [t[0], d]
-            c.append(n)
+            d["pooled_output"] = d["pooled_output"][:, :2048]
+            c.append([_truncate_conditioning_tokens(t[0], d, EMPTY_COND_MAX_TOKENS[comfy.supported_models.SD3]), d])
         return (c, )
 
 
@@ -702,94 +691,151 @@ class ConditioningBatch8:
 
 
 
+EMPTY_COND_TEXT_KEYS = (
+    "pooled_output",
+    "conditioning_llama3",
+    "conditioning_lyrics",
+    "conditioning_scale",
+    "conditioning_byt5small",
+    "conditioning_mt5xl",
+)
+
+# Joint-attention models see every zeroed token as one more copy of the context embedder bias,
+# so an empty conditioning longer than the empty prompt shifts the unconditional prediction.
+EMPTY_COND_MAX_TOKENS = {
+    comfy.supported_models.SD3: 154,
+}
+
+
+def is_sd3_conditioning(conditioning):
+    """SD3 layout: 4096-wide context with a 2048-wide pooled vector and no llama3 states."""
+    for cross_attn, extras in conditioning:
+        pooled = extras.get("pooled_output")
+        if cross_attn is None or not isinstance(pooled, torch.Tensor):
+            return False
+        if cross_attn.shape[-1] != 4096 or pooled.shape[-1] != 2048 or "conditioning_llama3" in extras:
+            return False
+    return len(conditioning) > 0
+
+
+def empty_cond_max_tokens(sibling, model=None):
+    if model is not None:
+        for config_class, n in EMPTY_COND_MAX_TOKENS.items():
+            if isinstance(model.model.model_config, config_class):
+                return n
+        return None
+    if is_sd3_conditioning(sibling):
+        return EMPTY_COND_MAX_TOKENS[comfy.supported_models.SD3]
+    return None
+
+
+def _truncate_conditioning_tokens(tokens, extras, max_tokens):
+    if max_tokens is None or tokens.shape[-2] <= max_tokens:
+        return tokens
+    mask = extras.get("attention_mask")
+    if isinstance(mask, torch.Tensor) and mask.ndim and mask.shape[-1] > max_tokens:
+        extras["attention_mask"] = mask[..., :max_tokens]
+    return tokens[..., :max_tokens, :]
+
+
+def empty_conditioning_from_sibling(sibling, model=None, copy_extra_keys=True, *, exclude_keys=()):
+    """Build an empty conditioning shaped like `sibling`: text tensors zeroed, other keys copied."""
+    max_tokens = empty_cond_max_tokens(sibling, model)
+
+    out = []
+    for cross_attn, extras in sibling:
+        d = {}
+        for k, v in extras.items():
+            if k in EMPTY_COND_TEXT_KEYS and isinstance(v, torch.Tensor):
+                d[k] = torch.zeros_like(v)
+            elif copy_extra_keys and k not in exclude_keys:
+                d[k] = v
+
+        if cross_attn is not None:
+            cross_attn = torch.zeros_like(_truncate_conditioning_tokens(cross_attn, d, max_tokens))
+
+        out.append([cross_attn, d])
+    return out
+
+
 class EmptyConditioningGenerator:
     def __init__(self, model=None, conditioning=None, device=None, dtype=None):
         """ device, dtype currently unused """
-        if model is not None:
-                    
-            self.device = device
-            self.dtype  = dtype
-        
-            import comfy.supported_models #type: ignore
-            self.model_config = model.model.model_config
+        self.device       = device
+        self.dtype        = dtype
+        self.model        = model
+        self.model_config = model.model.model_config if model is not None else None
+        self.conditioning = conditioning
+        self.llama3_shape = None
+        self.pooled_len   = 0
+        self._dims_ready  = False
 
-            self.llama3_shape = None
-            self.pooled_len    = 0
+    def _resolve_model_dims(self):
+        if self._dims_ready:
+            return
+        if self.model_config is None:
+            raise ValueError("EmptyConditioningGenerator needs a model or a conditioning to derive empty conditioning shapes.")
 
-            if isinstance(self.model_config, comfy.supported_models.SD3):
-                self.text_len_base = 154
-                self.text_channels = 4096
-                self.pooled_len    = 2048
-            elif isinstance(self.model_config, (comfy.supported_models.Flux, comfy.supported_models.FluxSchnell, comfy.supported_models.Chroma)):
-                self.text_len_base = 256
-                self.text_channels = 4096
-                self.pooled_len    = 768
-            elif isinstance(self.model_config, comfy.supported_models.AuraFlow):
-                self.text_len_base = 256
-                self.text_channels = 2048
-                #self.pooled_len    = 1
-            elif isinstance(self.model_config, comfy.supported_models.Stable_Cascade_C):
-                self.text_len_base = 77
-                self.text_channels = 1280
-                self.pooled_len    = 1280
-            elif isinstance(self.model_config, comfy.supported_models.WAN21_T2V) or isinstance(self.model_config, comfy.supported_models.WAN21_I2V):
-                self.text_len_base = 512
-                self.text_channels = 5120 # sometimes needs to be 4096, like when initializing in samplers_py in shark?
-                #self.pooled_len    = 1
-            elif isinstance(self.model_config, comfy.supported_models.HiDream):
-                self.text_len_base = 128
-                self.text_channels = 4096 # sometimes needs to be 4096, like when initializing in samplers_py in shark?
-                self.pooled_len    = 2048
-                self.llama3_shape  = torch.Size([1,32,128,4096])
-            elif isinstance(self.model_config, comfy.supported_models.LTXV):
-                self.text_len_base = 128
-                self.text_channels = 4096
-                #self.pooled_len    = 1
-            elif isinstance(self.model_config, comfy.supported_models.SD15):
-                self.text_len_base = 77
-                self.text_channels = 768
-                self.pooled_len    = 768
-            elif isinstance(self.model_config, comfy.supported_models.SDXL):
-                self.text_len_base = 77
-                self.text_channels = 2048
-                self.pooled_len    = 1280
-            elif isinstance(self.model_config, comfy.supported_models.HunyuanVideo) or \
-                isinstance (self.model_config, comfy.supported_models.HunyuanVideoI2V) or \
-                isinstance (self.model_config, comfy.supported_models.HunyuanVideoSkyreelsI2V):
-                self.text_len_base = 128
-                self.text_channels = 4096
-                #self.pooled_len    = 1
-            elif hasattr(comfy.supported_models, 'ZImage') and isinstance(self.model_config, comfy.supported_models.ZImage):
-                # ZImage uses Qwen3_4B text encoder (hidden_size=2560)
-                self.text_len_base = 256
-                self.text_channels = 2560
-            elif hasattr(comfy.supported_models, 'Lumina2') and isinstance(self.model_config, comfy.supported_models.Lumina2):
-                # Lumina2 uses Gemma2_2B text encoder (hidden_size=2304)
-                self.text_len_base = 256
-                self.text_channels = 2304
-            else:
-                if conditioning is not None:
-                    self.device        = conditioning[0][0].device
-                    self.dtype         = conditioning[0][0].dtype
-                    self.text_len_base = conditioning[0][0].shape[-2]
-                    if 'pooled_output' in conditioning[0][1]:
-                        self.pooled_len = conditioning[0][1]['pooled_output'].shape[-1]
-                    else:
-                        self.pooled_len = 0
-                    self.text_channels = conditioning[0][0].shape[-1]
-                else:
-                    raise ValueError(f"Unknown model config: {type(self.model_config)}. Pass conditioning as fallback.")
-        elif conditioning is not None:
-            self.device        = conditioning[0][0].device
-            self.dtype         = conditioning[0][0].dtype
-            self.text_len_base = conditioning[0][0].shape[-2]
-            if 'pooled_output' in conditioning[0][1]:
-                self.pooled_len = conditioning[0][1]['pooled_output'].shape[-1]
-            else:
-                self.pooled_len = 0
-            self.text_channels = conditioning[0][0].shape[-1]
-            
-    def get_empty_conditioning(self):
+        if isinstance(self.model_config, comfy.supported_models.SD3):
+            self.text_len_base = 154
+            self.text_channels = 4096
+            self.pooled_len    = 2048
+        elif isinstance(self.model_config, (comfy.supported_models.Flux, comfy.supported_models.Chroma)):
+            unet_config        = self.model_config.unet_config
+            self.text_len_base = 512 if isinstance(self.model_config, getattr(comfy.supported_models, "Flux2", ())) else 256
+            self.text_channels = unet_config.get("context_in_dim", 4096)
+            self.pooled_len    = unet_config.get("vec_in_dim") or 0
+        elif isinstance(self.model_config, comfy.supported_models.AuraFlow):
+            self.text_len_base = 256
+            self.text_channels = 2048
+            #self.pooled_len    = 1
+        elif isinstance(self.model_config, comfy.supported_models.Stable_Cascade_C):
+            self.text_len_base = 77
+            self.text_channels = 1280
+            self.pooled_len    = 1280
+        elif isinstance(self.model_config, comfy.supported_models.WAN21_T2V) or isinstance(self.model_config, comfy.supported_models.WAN21_I2V):
+            self.text_len_base = 512
+            self.text_channels = 4096
+            #self.pooled_len    = 1
+        elif isinstance(self.model_config, comfy.supported_models.HiDream):
+            self.text_len_base = 128
+            self.text_channels = 4096 # sometimes needs to be 4096, like when initializing in samplers_py in shark?
+            self.pooled_len    = 2048
+            self.llama3_shape  = torch.Size([1,32,128,4096])
+        elif isinstance(self.model_config, comfy.supported_models.LTXV):
+            self.text_len_base = 1024 if isinstance(self.model_config, getattr(comfy.supported_models, "LTXAV", ())) else 128
+            self.text_channels = self.model_config.unet_config.get("cross_attention_dim", 4096)
+        elif isinstance(self.model_config, comfy.supported_models.SD15):
+            self.text_len_base = 77
+            self.text_channels = 768
+            self.pooled_len    = 768
+        elif isinstance(self.model_config, comfy.supported_models.SDXL):
+            self.text_len_base = 77
+            self.text_channels = 2048
+            self.pooled_len    = 1280
+        elif isinstance(self.model_config, comfy.supported_models.HunyuanVideo):
+            unet_config        = self.model_config.unet_config
+            self.text_len_base = 256
+            self.text_channels = unet_config.get("context_in_dim", 4096)
+            self.pooled_len    = unet_config.get("vec_in_dim") or 0
+        elif isinstance(self.model_config, getattr(comfy.supported_models, "Lumina2", ())):
+            default_channels = 2560 if isinstance(self.model_config, getattr(comfy.supported_models, "ZImage", ())) else 2304
+            self.text_len_base = 256
+            self.text_channels = self.model_config.unet_config.get("cap_feat_dim", default_channels)
+        else:
+            raise ValueError(f"Unknown model config: {type(self.model_config)}. Connect at least one conditioning so the empty one can be derived from it.")
+        self._dims_ready = True
+
+    def get_empty_conditioning(self, sibling=None, *, copy_extra_keys=True):
+        if sibling is None:
+            sibling = self.conditioning
+        if sibling is not None:
+            # Replaying a sibling's regional callback would replace the empty prompt with its text.
+            return empty_conditioning_from_sibling(
+                sibling, self.model, copy_extra_keys,
+                exclude_keys=("callback_regional", "AttnMask", "RegContext", "RegParam"),
+            )
+        self._resolve_model_dims()
         if self.llama3_shape is not None and self.pooled_len > 0:
             return [[
                 torch.zeros((1, self.text_len_base, self.text_channels)),
@@ -813,52 +859,26 @@ class EmptyConditioningGenerator:
 
     def get_empty_conditionings(self, count):
         return [self.get_empty_conditioning() for _ in range(count)]
-    
-    def zero_none_conditionings_(self, *conds):
+
+    def zero_none_conditionings_(self, *conds, copy_extra_keys=True):
+        """Replace each None with an empty conditioning. Shaped like the first connected
+        conditioning when one exists, otherwise built from the model table."""
         if len(conds) == 1 and isinstance(conds[0], (list, tuple)):
             conds = conds[0]
-        
-        is_list = isinstance(conds, list)
-        conds_list = conds if is_list else list(conds)
-        for i, cond in enumerate(conds_list):
-            conds_list[i] = self.get_empty_conditioning() if cond is None else cond
-        return conds_list if is_list else type(conds)(conds_list)
+        sibling = next((cond for cond in conds if cond is not None), None)
+        result = conds if isinstance(conds, list) else list(conds)
+        for i, cond in enumerate(result):
+            if cond is None:
+                result[i] = self.get_empty_conditioning(sibling, copy_extra_keys=copy_extra_keys)
+        return result if isinstance(conds, list) else tuple(result)
 
-
-"""def zero_conditioning_from_list(conds):
-    for cond in conds:
-        if cond is not None:
-            for i in range(len(cond)):
-                pooled     = cond[i][1].get('pooled_output')
-                pooled_len = pooled.shape[-1] if pooled is not None else 1    # 1 default pooled_output len for those without it
-                
-                cond_zero  = [[
-                    torch.zeros_like(cond[i][0]),
-                    {"pooled_output": torch.zeros((1,pooled_len), dtype=cond[i][0].dtype, device=cond[i][0].device)},
-                ]]
-                
-            return cond_zero"""
 
 def zero_conditioning_from_list(conds):
     for cond in conds:
-        if cond is not None and len(cond) > 0:
-            cond_zero = []
-            for i in range(len(cond)):
-                pooled = cond[i][1].get('pooled_output')
-                llama3 = cond[i][1].get('conditioning_llama3')
-
-                pooled_len = pooled.shape[-1] if pooled is not None else 1
-                llama3_shape = llama3.shape if llama3 is not None else (1, 32, 128, 4096)
-
-                cond_zero.append([
-                    torch.zeros_like(cond[i][0]),
-                    {
-                        "pooled_output": torch.zeros((1, pooled_len), dtype=cond[i][0].dtype, device=cond[i][0].device),
-                        "conditioning_llama3": torch.zeros(llama3_shape, dtype=cond[i][0].dtype, device=cond[i][0].device),
-                    },
-                ])
-            return cond_zero
+        if cond:
+            return empty_conditioning_from_sibling(cond)
     return None
+
 
 class TemporalMaskGenerator:
     @classmethod
@@ -1225,8 +1245,8 @@ class ClownRegionalConditioning_AB:
                                 invert_mask              : bool   = False,
                                 ) -> Tuple[Tensor]:
 
-        default_dtype  = torch.float64
-        default_device = torch.device("cuda") 
+        default_device = get_torch_device()
+        default_dtype  = clamp_dtype(torch.float64, default_device)
         
         if end_step == -1:
             end_step = MAX_STEPS
@@ -1256,8 +1276,7 @@ class ClownRegionalConditioning_AB:
             cond = None
 
         elif mask is not None:
-            sample_cond = next((c for c in [conditioning_A, conditioning_B] if c is not None), None)
-            EmptyCondGen = EmptyConditioningGenerator(model, conditioning=sample_cond)
+            EmptyCondGen = EmptyConditioningGenerator(model)
             conditioning_A, conditioning_B = EmptyCondGen.zero_none_conditionings_([conditioning_A, conditioning_B])
             
             cond = copy.deepcopy(conditioning_A)
@@ -1456,8 +1475,8 @@ class ClownRegionalConditioning_ABC:
                                 invert_mask              : bool   = False,
                                 ) -> Tuple[Tensor]:
 
-        default_dtype  = torch.float64
-        default_device = torch.device("cuda") 
+        default_device = get_torch_device()
+        default_dtype  = clamp_dtype(torch.float64, default_device)
         
         if end_step == -1:
             end_step = MAX_STEPS
@@ -1497,8 +1516,7 @@ class ClownRegionalConditioning_ABC:
 
         elif mask_A is not None:
             
-            sample_cond = next((c for c in [conditioning_A, conditioning_B, conditioning_C] if c is not None), None)
-            EmptyCondGen = EmptyConditioningGenerator(model, conditioning=sample_cond)
+            EmptyCondGen = EmptyConditioningGenerator(model)
             conditioning_A, conditioning_B, conditioning_C = EmptyCondGen.zero_none_conditionings_([conditioning_A, conditioning_B, conditioning_C])
 
             conditioning = copy.deepcopy(conditioning_A)
@@ -1806,12 +1824,12 @@ class ClownRegionalConditionings:
                                 invert_masks             : bool   = False,
                                 ) -> Tuple[Tensor]:
 
-        default_dtype  = torch.float64
-        default_device = torch.device("cuda") 
+        default_device = get_torch_device()
+        default_dtype  = clamp_dtype(torch.float64, default_device)
         
         if not cond_regions:
             return (None,)
-            
+
         cond_list               = [region['conditioning']       for region in cond_regions]
         mask_list               = [region['mask']               for region in cond_regions]
         edge_width_list         = [region['edge_width']         for region in cond_regions]
@@ -1841,8 +1859,7 @@ class ClownRegionalConditionings:
         floors  = F.pad(floors,  (0, MAX_STEPS), value=0.0)
         floors  = torch.cat((prepend, floors), dim=0)
 
-        sample_cond = next((c for c in cond_list if c is not None), None)
-        EmptyCondGen = EmptyConditioningGenerator(model, conditioning=sample_cond)
+        EmptyCondGen = EmptyConditioningGenerator(model)
         cond_list = cast(List[List[Tuple[torch.Tensor, Dict[str, Any]]]], EmptyCondGen.zero_none_conditionings_(cond_list))
         
         conditioning = copy.deepcopy(cond_list[0])
@@ -1885,9 +1902,9 @@ class ClownRegionalConditionings:
             conditioning[0][1]['AttnMask']   = AttnMask
             conditioning[0][1]['RegContext'] = RegContext
             conditioning[0][1]['RegParam']   = RegionalParameters(weights, floors)
-            
+
             conditioning = merge_with_base(base=conditioning, others=cond_list)
-            
+
             if 'pooled_output' in conditioning[0][1] and conditioning[0][1]['pooled_output'] is not None:
                 conditioning[0][1]['pooled_output'] = torch.stack([cond_tmp[0][1]['pooled_output'] for cond_tmp in cond_list]).mean(dim=0)
 
@@ -1953,11 +1970,9 @@ def merge_with_base(
                     info_i = pos[lvl][1]
                     if key in info_i and isinstance(info_i[key], torch.Tensor):
                         pieces.append(info_i[key])
-            # Resolve dim dynamically for 2D/1D tensors (e.g. attention_mask with shape B, T)
-            dim_i = dim
-            if len(val.shape) < 3:
-                dim_i = -1
-            pieces = pad_tensor_list_to_max_len(pieces, dim=dim_i)
+            # Token masks store length on the last axis. Scalar metadata can be summed directly.
+            if val.ndim > 0:
+                pieces = pad_tensor_list_to_max_len(pieces, dim=dim if val.ndim >= 3 else -1)
             base[lvl][1][key] = sum(pieces)
 
     return base

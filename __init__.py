@@ -1,38 +1,34 @@
 import importlib
 import os
 
-from . import loaders
+from functools import partial
+from math import *
+
+import torch
+import comfy.samplers
+from comfy.samplers import SchedulerHandler, SCHEDULER_HANDLERS, SCHEDULER_NAMES
+
 from . import sigmas
+
+if "bong_tangent" not in SCHEDULER_HANDLERS:
+    SCHEDULER_HANDLERS["bong_tangent"] = SchedulerHandler(handler=sigmas.bong_tangent_scheduler, use_ms=True)
+if "beta57" not in SCHEDULER_HANDLERS:
+    SCHEDULER_HANDLERS["beta57"] = SchedulerHandler(handler=partial(comfy.samplers.beta_scheduler, alpha=0.5, beta=0.7), use_ms=True)
+
+# Extensions can hold references to either list or replace one of them.
+for names in (SCHEDULER_NAMES, comfy.samplers.KSampler.SCHEDULERS):
+    for scheduler_name in ("bong_tangent", "beta57"):
+        if scheduler_name not in names:
+            names.append(scheduler_name)
+
+from . import loaders
 from . import conditioning
 from . import images
 from . import models
 from . import helper_sigma_preview_image_preproc
 from . import nodes_misc
-
 from . import nodes_latents
 from . import nodes_precision
-
-
-import torch
-from math import *
-
-
-from functools import partial
-import comfy.samplers
-from comfy.samplers import SchedulerHandler, SCHEDULER_HANDLERS, SCHEDULER_NAMES
-
-if "bong_tangent" not in SCHEDULER_HANDLERS:
-    SCHEDULER_HANDLERS["bong_tangent"] = SchedulerHandler(handler=sigmas.bong_tangent_scheduler, use_ms=True)
-    SCHEDULER_NAMES.append("bong_tangent")
-
-if "beta57" not in SCHEDULER_HANDLERS:
-    SCHEDULER_HANDLERS["beta57"] = SchedulerHandler(handler=partial(comfy.samplers.beta_scheduler, alpha=0.5, beta=0.7), use_ms=True)
-    SCHEDULER_NAMES.append("beta57")
-
-    new_scheduler_name = "beta57"
-    if new_scheduler_name not in SCHEDULER_NAMES:
-        SCHEDULER_NAMES.append(new_scheduler_name)
-
 from . import res4lyf
 from .res4lyf import RESplain
 

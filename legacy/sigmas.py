@@ -1257,12 +1257,11 @@ def get_sigmas(model, scheduler, steps, denoise, lq_inflection_percent=0.5): #ad
         linear_steps = int(total_steps * lq_inflection_percent)
         sigmas = comfy.samplers.linear_quadratic_schedule(model_sampling, total_steps, threshold_noise=0.025, linear_steps=linear_steps)
     else:
-        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, total_steps).cpu()
+        sigmas = comfy.samplers.calculate_sigmas(model_sampling, scheduler, total_steps)
     
     if isinstance(sigmas, tuple):
         sigmas = sigmas[0]
-    sigmas = sigmas[-(steps + 1):]
-    return sigmas
+    return sigmas[-(steps + 1):].cpu()
 
 
 
